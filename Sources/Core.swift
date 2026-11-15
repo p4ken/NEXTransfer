@@ -6,10 +6,25 @@ import AppKit
 struct DLNAImageItem: Identifiable, Hashable {
   let id: String
   let title: String
+  let captureDate: String?
   let lrgURL: URL?
   let smURL: URL?
   let tnURL: URL?
   let orgURL: URL?
+}
+
+struct DLNADateFolder: Identifiable, Hashable {
+  let id: String
+  let title: String
+
+  var sortKey: Int {
+    title.split(separator: "-").reduce(0) { ($0 * 100) + (Int($1) ?? 0) }
+  }
+}
+
+struct DLNAContainer {
+  let id: String
+  let title: String
 }
 
 // MARK: - Image Saver
@@ -61,6 +76,7 @@ class ImageSaver: ObservableObject {
 // MARK: - ViewModel
 @MainActor
 class DLNAViewModel: ObservableObject {
+  @Published var dateFolders: [DLNADateFolder] = []
   @Published var images: [DLNAImageItem] = []
   @Published var isLoading = false
   @Published var statusMessage: String?   // replaces errorMessage for both info and errors
@@ -69,35 +85,51 @@ class DLNAViewModel: ObservableObject {
   private let client = DLNAClient()
   private var loadTask: Task<Void, Never>?
 
-  func loadImages() {
+  func loadDates() {
     // Cancel any in-flight load (e.g. user pressed Retry while retrying)
     loadTask?.cancel()
     isLoading = true
     errorMessage = nil
     statusMessage = nil
+    dateFolders = []
     images = []
 
     loadTask = Task {
-      await runLoadLoop()
+      await runDateLoadLoop()
     }
   }
 
-  private func runLoadLoop() async {
+  func loadImages(in folder: DLNADateFolder) {
+    loadTask?.cancel()
+    images = []
+    isLoading = true
+    errorMessage = nil
+    statusMessage = "Loading \(folder.title)…"
+
+    loadTask = Task {
+      do {
+        self.images = try await client.fetchImages(in: folder)
+        self.isLoading = false
+        self.statusMessage = nil
+      } catch {
+        guard !Task.isCancelled else { return }
+        self.errorMessage = "Error: \(error.localizedDescription)\nPlease check your Wi-Fi connection."
+        self.isLoading = false
+      }
+    }
+  }
+
+  private func runDateLoadLoop() async {
     while !Task.isCancelled {
       do {
-        for try await item in client.fetchImages() {
+        for try await folders in client.fetchDateFolderPages() {
           guard !Task.isCancelled else { break }
-          self.images.append(item)
-          // Hide the loading spinner as soon as the first image arrives
-          if self.isLoading {
-            self.isLoading = false
-            self.statusMessage = nil
-          }
+          self.dateFolders = Array(Set(self.dateFolders).union(folders))
+            .sorted { $0.sortKey > $1.sortKey }
+          // The newest page arrives first; do not make the user wait for older pages.
+          self.isLoading = false
+          self.statusMessage = nil
         }
-        guard !Task.isCancelled else { break }
-        // Sort by DLNA objectID descending after stream completes (larger ID = newer photo)
-        self.images.sort { (Int($0.id) ?? 0) > (Int($1.id) ?? 0) }
-        self.isLoading = false
         return
 
       } catch let error as NSError where error.code == NSURLErrorNotConnectedToInternet
@@ -105,7 +137,7 @@ class DLNAViewModel: ObservableObject {
                                       || error.code == NSURLErrorCannotConnectToHost {
         // The OS sees the camera network as "no internet" right after switching Wi-Fi.
         // Clear any stale images and wait briefly before retrying.
-        self.images = []
+        self.dateFolders = []
         self.isLoading = true
         self.statusMessage = "Waiting for camera network…"
         try? await Task.sleep(for: .seconds(2))
@@ -162,33 +194,76 @@ struct ContentView: View {
             Text(error)
               .multilineTextAlignment(.center)
               .padding()
-            Button("Retry") { viewModel.loadImages() }
+            Button("Retry") { viewModel.loadDates() }
           }
           .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-          ScrollView {
-            LazyVGrid(columns: columns, spacing: 10) {
-              ForEach(viewModel.images) { item in
-                ImageThumbnailView(item: item, isSaving: imageSaver.isSaving) {
-                  imageSaver.saveImage(item: item)
-                }
+          if viewModel.dateFolders.count == 1, let folder = viewModel.dateFolders.first {
+            DateImagesView(folder: folder, columns: columns, imageSaver: imageSaver)
+          } else {
+            List(viewModel.dateFolders) { folder in
+              NavigationLink(folder.title) {
+                DateImagesView(folder: folder, columns: columns, imageSaver: imageSaver)
               }
             }
-            .padding()
           }
         }
       }
       .navigationTitle("NEX-6 Wireless Transfer")
       .toolbar {
         ToolbarItem(placement: .primaryAction) {
-          Button(action: { viewModel.loadImages() }) {
+          Button(action: { viewModel.loadDates() }) {
             Image(systemName: "arrow.clockwise")
           }
         }
       }
     }
     .frame(minWidth: 400, minHeight: 100)
-    .onAppear { viewModel.loadImages() }
+    .onAppear { viewModel.loadDates() }
+  }
+}
+
+private struct DateImagesView: View {
+  let folder: DLNADateFolder
+  let columns: [GridItem]
+  @ObservedObject var imageSaver: ImageSaver
+  @StateObject private var viewModel = DLNAViewModel()
+
+  var body: some View {
+    Group {
+      if viewModel.isLoading {
+        ProgressView(viewModel.statusMessage ?? "Loading images...")
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+      } else if let error = viewModel.errorMessage {
+        VStack {
+          Text(error).multilineTextAlignment(.center).padding()
+          Button("Retry") { viewModel.loadImages(in: folder) }
+        }
+      } else {
+        ImageGridView(images: viewModel.images, columns: columns, imageSaver: imageSaver)
+      }
+    }
+    .navigationTitle(folder.title)
+    .onAppear { viewModel.loadImages(in: folder) }
+  }
+}
+
+private struct ImageGridView: View {
+  let images: [DLNAImageItem]
+  let columns: [GridItem]
+  @ObservedObject var imageSaver: ImageSaver
+
+  var body: some View {
+    ScrollView {
+      LazyVGrid(columns: columns, spacing: 10) {
+        ForEach(images) { item in
+          ImageThumbnailView(item: item, isSaving: imageSaver.isSaving) {
+            imageSaver.saveImage(item: item)
+          }
+        }
+      }
+      .padding()
+    }
   }
 }
 
@@ -262,27 +337,60 @@ class DLNAClient: NSObject {
     return URLSession(configuration: config)
   }()
 
-  // Returns an AsyncThrowingStream so callers can display images as they arrive
-  func fetchImages() -> AsyncThrowingStream<DLNAImageItem, Error> {
+  func fetchDateFolderPages() -> AsyncThrowingStream<[DLNADateFolder], Error> {
     AsyncThrowingStream { continuation in
       Task {
         do {
-          let controlPath = try await getControlURL()
-          let fullControlURL =
-            controlPath.hasPrefix("http")
-            ? URL(string: controlPath)!
-            : URL(string: baseURLString + controlPath)!
-          try await browseRecursive(
-            controlURL: fullControlURL,
-            objectID: "0",
-            continuation: continuation
-          )
+          let url = try await controlURL()
+          guard let parent = try await findDateFolderParent(controlURL: url, objectID: "0") else {
+            continuation.yield([])
+            continuation.finish()
+            return
+          }
+
+          let firstPage = parent.firstPage
+          let lastPageStart = max(0, ((firstPage.totalMatches - 1) / 100) * 100)
+          var pageStarts = Array(stride(from: 0, to: firstPage.totalMatches, by: 100))
+          pageStarts.removeAll { $0 == lastPageStart || $0 == 0 }
+
+          // The camera returns oldest first, so fetch the newest page before older pages.
+          if lastPageStart == 0 {
+            continuation.yield(dateFolders(from: firstPage))
+          } else {
+            let lastPage = try await browse(
+              controlURL: url, objectID: parent.id, startingIndex: lastPageStart)
+            continuation.yield(dateFolders(from: lastPage))
+            continuation.yield(dateFolders(from: firstPage))
+          }
+
+          for startingIndex in pageStarts.reversed() {
+            let page = try await browse(controlURL: url, objectID: parent.id, startingIndex: startingIndex)
+            continuation.yield(dateFolders(from: page))
+          }
           continuation.finish()
         } catch {
           continuation.finish(throwing: error)
         }
       }
     }
+  }
+
+  func fetchImages(in folder: DLNADateFolder) async throws -> [DLNAImageItem] {
+    let result = try await browseAll(controlURL: try await controlURL(), objectID: folder.id)
+    // ISO 8601 timestamps sort lexically, so this is oldest first.
+    return result.items.sorted {
+      let lhs = $0.captureDate ?? ""
+      let rhs = $1.captureDate ?? ""
+      return lhs == rhs ? $0.id < $1.id : lhs < rhs
+    }
+  }
+
+  private func controlURL() async throws -> URL {
+    let controlPath = try await getControlURL()
+    guard let url = URL(string: controlPath.hasPrefix("http") ? controlPath : baseURLString + controlPath) else {
+      throw URLError(.badURL)
+    }
+    return url
   }
 
   private func getControlURL() async throws -> String {
@@ -298,13 +406,50 @@ class DLNAClient: NSObject {
     }
   }
 
-  // Yields each discovered image item immediately; directories are traversed sequentially
-  // (no parallelism) to avoid overloading the camera's limited processing capacity.
-  private func browseRecursive(
-    controlURL: URL,
-    objectID: String,
-    continuation: AsyncThrowingStream<DLNAImageItem, Error>.Continuation
-  ) async throws {
+  private struct DateFolderParent {
+    let id: String
+    let firstPage: BrowseResponseParser.Result
+  }
+
+  private func findDateFolderParent(controlURL: URL, objectID: String) async throws -> DateFolderParent? {
+    let result = try await browse(controlURL: controlURL, objectID: objectID, startingIndex: 0)
+    if !dateFolders(from: result).isEmpty {
+      return DateFolderParent(id: objectID, firstPage: result)
+    }
+    for container in result.containers {
+      if let parentID = try await findDateFolderParent(controlURL: controlURL, objectID: container.id) {
+        return parentID
+      }
+    }
+    return nil
+  }
+
+  private func dateFolders(from result: BrowseResponseParser.Result) -> [DLNADateFolder] {
+    result.containers.compactMap { container in
+      guard container.title.range(of: "^\\d{4}-\\d{1,2}-\\d{1,2}$", options: .regularExpression) != nil else {
+        return nil
+      }
+      return DLNADateFolder(id: container.id, title: container.title)
+    }
+  }
+
+  private func browseAll(controlURL: URL, objectID: String) async throws -> BrowseResponseParser.Result {
+    var allResults = BrowseResponseParser.Result()
+    var startingIndex = 0
+
+    while true {
+      let page = try await browse(
+        controlURL: controlURL, objectID: objectID, startingIndex: startingIndex)
+      allResults.items += page.items
+      allResults.containers += page.containers
+
+      guard page.numberReturned > 0 else { return allResults }
+      startingIndex += page.numberReturned
+      guard startingIndex < page.totalMatches else { return allResults }
+    }
+  }
+
+  private func browse(controlURL: URL, objectID: String, startingIndex: Int) async throws -> BrowseResponseParser.Result {
     let soapBody = """
       <?xml version="1.0" encoding="utf-8"?>
       <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
@@ -313,7 +458,7 @@ class DLNAClient: NSObject {
             <ObjectID>\(objectID)</ObjectID>
             <BrowseFlag>BrowseDirectChildren</BrowseFlag>
             <Filter>*</Filter>
-            <StartingIndex>0</StartingIndex>
+            <StartingIndex>\(startingIndex)</StartingIndex>
             <RequestedCount>100</RequestedCount>
             <SortCriteria></SortCriteria>
           </u:Browse>
@@ -333,19 +478,7 @@ class DLNAClient: NSObject {
     let parser = BrowseResponseParser(data: data)
     let result = parser.parse()
 
-    // Yield discovered images immediately so the UI can render them right away
-    for item in result.items {
-      continuation.yield(item)
-    }
-
-    // Recurse into subdirectories one at a time (sequential, no parallelism)
-    for containerID in result.containerIDs {
-      try await browseRecursive(
-        controlURL: controlURL,
-        objectID: containerID,
-        continuation: continuation
-      )
-    }
+    return result
   }
 }
 
@@ -394,10 +527,13 @@ class DeviceDescriptionParser: NSObject, XMLParserDelegate {
 class BrowseResponseParser: NSObject, XMLParserDelegate {
   struct Result {
     var items: [DLNAImageItem] = []
-    var containerIDs: [String] = []
+    var containers: [DLNAContainer] = []
+    var numberReturned = 0
+    var totalMatches = 0
   }
   private let parser: XMLParser
   private var resultString = "", inResult = false
+  private var currentElement = "", numberReturnedString = "", totalMatchesString = ""
 
   init(data: Data) {
     self.parser = XMLParser(data: data)
@@ -407,14 +543,26 @@ class BrowseResponseParser: NSObject, XMLParserDelegate {
   func parse() -> Result {
     parser.parse()
     guard let data = resultString.data(using: .utf8) else { return Result() }
-    return DIDLLiteParser(data: data).parse()
+    var result = DIDLLiteParser(data: data).parse()
+    result.numberReturned = Int(numberReturnedString) ?? result.items.count + result.containers.count
+    result.totalMatches = Int(totalMatchesString) ?? result.numberReturned
+    return result
   }
 
   func parser(
     _ p: XMLParser, didStartElement e: String, namespaceURI n: String?, qualifiedName q: String?,
     attributes a: [String: String]
-  ) { if e == "Result" { inResult = true } }
-  func parser(_ p: XMLParser, foundCharacters s: String) { if inResult { resultString += s } }
+  ) {
+    currentElement = e
+    if e == "Result" { inResult = true }
+    if e == "NumberReturned" { numberReturnedString = "" }
+    if e == "TotalMatches" { totalMatchesString = "" }
+  }
+  func parser(_ p: XMLParser, foundCharacters s: String) {
+    if inResult { resultString += s }
+    if currentElement == "NumberReturned" { numberReturnedString += s }
+    if currentElement == "TotalMatches" { totalMatchesString += s }
+  }
   func parser(
     _ p: XMLParser, didEndElement e: String, namespaceURI n: String?, qualifiedName q: String?
   ) { if e == "Result" { inResult = false } }
@@ -422,8 +570,12 @@ class BrowseResponseParser: NSObject, XMLParserDelegate {
 
 class DIDLLiteParser: NSObject, XMLParserDelegate {
   private let parser: XMLParser
-  private var items: [DLNAImageItem] = [], containerIDs: [String] = []
+  private var items: [DLNAImageItem] = [], containers: [DLNAContainer] = []
   private var currentElement = "", currentID = "", isImage = false
+  private var currentContainerID: String?
+  private var currentTitle = ""
+  private var captureDate: String?
+  private var currentCaptureDate = ""
   private var lrgURL: URL?, smURL: URL?, tnURL: URL?, orgURL: URL?
   private var currentResURL = ""
 
@@ -434,7 +586,7 @@ class DIDLLiteParser: NSObject, XMLParserDelegate {
   }
   func parse() -> BrowseResponseParser.Result {
     parser.parse()
-    return BrowseResponseParser.Result(items: items, containerIDs: containerIDs)
+    return BrowseResponseParser.Result(items: items, containers: containers)
   }
 
   func parser(
@@ -442,14 +594,21 @@ class DIDLLiteParser: NSObject, XMLParserDelegate {
     attributes a: [String: String]
   ) {
     currentElement = e
-    if e == "container", let id = a["id"] { containerIDs.append(id) }
+    if e == "container" {
+      currentContainerID = a["id"]
+      currentTitle = ""
+    }
     if e == "item" {
       currentID = a["id"] ?? UUID().uuidString
       lrgURL = nil; smURL = nil; tnURL = nil; orgURL = nil
+      captureDate = nil
+      currentCaptureDate = ""
       currentResURL = ""
       isImage = false
     }
     if e == "res" { currentResURL = "" }
+    if e == "dc:title" || e == "title" { currentTitle = "" }
+    if e == "dc:date" || e == "date" { currentCaptureDate = "" }
   }
   func parser(_ p: XMLParser, foundCharacters s: String) {
     let str = s.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -458,6 +617,8 @@ class DIDLLiteParser: NSObject, XMLParserDelegate {
       if str.contains("image") { isImage = true }
     }
     if currentElement == "res" { currentResURL += str }
+    if currentElement == "dc:title" || currentElement == "title" { currentTitle += str }
+    if currentElement == "dc:date" || currentElement == "date" { currentCaptureDate += str }
   }
   func parser(
     _ p: XMLParser, didEndElement e: String, namespaceURI n: String?, qualifiedName q: String?
@@ -469,10 +630,16 @@ class DIDLLiteParser: NSObject, XMLParserDelegate {
       else if path.contains("/TN_") { tnURL = url }
       else { orgURL = url }
     }
+    if e == "dc:date" || e == "date" { captureDate = currentCaptureDate }
+    if e == "container", let id = currentContainerID {
+      containers.append(DLNAContainer(id: id, title: currentTitle))
+      currentContainerID = nil
+    }
     if e == "item" && isImage {
       items.append(
         DLNAImageItem(
-          id: currentID, title: "", lrgURL: lrgURL, smURL: smURL, tnURL: tnURL, orgURL: orgURL))
+          id: currentID, title: "", captureDate: captureDate, lrgURL: lrgURL, smURL: smURL,
+          tnURL: tnURL, orgURL: orgURL))
     }
   }
 }
