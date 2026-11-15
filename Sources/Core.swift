@@ -1,6 +1,9 @@
 import Foundation
 import SwiftUI
 import AppKit
+import CoreWLAN
+import CoreLocation
+import Security
 
 // MARK: - Models
 struct DLNAImageItem: Identifiable, Hashable {
@@ -73,6 +76,165 @@ class ImageSaver: ObservableObject {
   }
 }
 
+// MARK: - Camera Wi-Fi Auto Connect
+/// While "Searching for camera..." is shown, watches for the camera's
+/// DIRECT-* network and joins it.
+///
+/// Candidates must satisfy BOTH:
+///   1. SSID starts with "DIRECT-", and
+///   2. the SSID is in the interface's configured (remembered) network
+///      profiles — i.e. it has been joined before and selecting it in
+///      the Wi-Fi menu connects without asking for a password.
+///
+/// A never-joined DIRECT-* network (e.g. a printer's) is never even
+/// attempted: it has no saved password, so `associate` cannot succeed,
+/// and trying it only delays the real camera.  This configured-only
+/// filter replaces the earlier "newly appeared since launch" rule,
+/// whose job was telling the camera apart from other DIRECT-*
+/// networks; as a side effect, a camera that is already on when the
+/// app launches is now joined too.
+///
+/// Candidates are tried strongest-signal first, all in one pass.
+/// A failed SSID is not blacklisted forever — it gets a short
+/// cooldown and is retried on a later scan (the camera may still
+/// have been booting).
+///
+/// Joining tries, in order: `passwordOverride`, the saved AirPort
+/// password in the Keychain, then `nil` (already-known network).
+/// Passing `nil` alone is unreliable on recent macOS for saved
+/// networks, hence the Keychain step.
+final class CameraWiFiWatcher: NSObject, CLLocationManagerDelegate {
+  /// Password shown on the camera, if you want to supply it from code.
+  /// Leave empty to use the Keychain / known-network path.
+  var passwordOverride: String = ""
+
+  private let locationManager = CLLocationManager()
+  private var scanTask: Task<Void, Never>?
+  private let lock = NSLock()
+  private var lastAttemptAt: [String: Date] = [:]
+  private let retryCooldown: TimeInterval = 15
+
+  func start(onStatus: @escaping @MainActor (String) -> Void) {
+    stop()
+    lock.lock()
+    lastAttemptAt = [:]
+    lock.unlock()
+
+    locationManager.delegate = self
+    switch locationManager.authorizationStatus {
+    case .notDetermined:
+      // Without this, scan results have their SSIDs redacted on macOS 14+.
+      locationManager.requestAlwaysAuthorization()
+    case .denied, .restricted:
+      Task { @MainActor in
+        onStatus("Wi-Fi search needs Location permission to read network names (SSID)")
+      }
+    default:
+      break
+    }
+
+    scanTask = Task.detached(priority: .utility) { [weak self] in
+      while !Task.isCancelled {
+        self?.scanOnce(onStatus: onStatus)
+        try? await Task.sleep(for: .seconds(3))
+      }
+    }
+  }
+
+  func stop() {
+    scanTask?.cancel()
+    scanTask = nil
+  }
+
+  // Authorization may arrive after start(); the scan loop keeps running
+  // and starts seeing real SSIDs as soon as it is granted.
+  func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {}
+
+  /// SSIDs of every network this Mac has joined before.
+  /// `configuration()` returns nil on error; `networkProfiles` is an
+  /// NSOrderedSet of CWNetworkProfile (order = auto-join order).
+  private static func configuredSSIDs(of interface: CWInterface) -> Set<String> {
+    guard let profiles = interface.configuration()?.networkProfiles else { return [] }
+    return Set(profiles.array.compactMap { ($0 as? CWNetworkProfile)?.ssid })
+  }
+
+  private func scanOnce(onStatus: @escaping @MainActor (String) -> Void) {
+    guard let interface = CWWiFiClient.shared().interface() else { return }
+
+    // Already on a camera network — nothing to switch.
+    if let current = interface.ssid(), current.hasPrefix("DIRECT-") { return }
+
+    // If the configured list cannot be read, do not guess: attempting
+    // unknown networks is exactly the failure this version removes.
+    let known = Self.configuredSSIDs(of: interface)
+    guard !known.isEmpty else { return }
+
+    let networks: Set<CWNetwork>
+    do {
+      networks = try interface.scanForNetworks(withSSID: nil)
+    } catch {
+      return  // Transient scan failure; the next round retries.
+    }
+
+    // Without Location authorization every SSID is nil, so this is empty.
+    let candidates = networks
+      .filter { network in
+        guard let ssid = network.ssid, ssid.hasPrefix("DIRECT-") else { return false }
+        return known.contains(ssid)
+      }
+      .sorted { $0.rssiValue > $1.rssiValue }
+    guard !candidates.isEmpty else { return }
+
+    // Drop candidates still in their post-failure cooldown.
+    lock.lock()
+    let now = Date()
+    let eligible = candidates.filter { network in
+      guard let ssid = network.ssid, let last = lastAttemptAt[ssid] else { return true }
+      return now.timeIntervalSince(last) >= retryCooldown
+    }
+    lock.unlock()
+    guard !eligible.isEmpty else { return }
+
+    for target in eligible {
+      guard let ssid = target.ssid else { continue }
+      lock.lock()
+      lastAttemptAt[ssid] = Date()
+      lock.unlock()
+
+      Task { @MainActor in onStatus("Found \(ssid) — connecting…") }
+
+      let password = !passwordOverride.isEmpty ? passwordOverride : Self.savedPassword(for: ssid)
+      do {
+        try interface.associate(to: target, password: password)
+        Task { @MainActor in onStatus("Joined \(ssid) — waiting for camera…") }
+        return
+      } catch {
+        continue  // Try the next known candidate in this same pass.
+      }
+    }
+
+    if let first = eligible.first, let ssid = first.ssid {
+      Task { @MainActor in
+        onStatus("Found \(ssid), but joining failed — will retry")
+      }
+    }
+  }
+
+  private static func savedPassword(for ssid: String) -> String? {
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: "AirPort Network Password",
+      kSecAttrAccount as String: ssid,
+      kSecReturnData as String: true,
+      kSecMatchLimit as String: kSecMatchLimitOne,
+    ]
+    var result: AnyObject?
+    guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+          let data = result as? Data else { return nil }
+    return String(data: data, encoding: .utf8)
+  }
+}
+
 // MARK: - ViewModel
 @MainActor
 class DLNAViewModel: ObservableObject {
@@ -83,6 +245,7 @@ class DLNAViewModel: ObservableObject {
   @Published var errorMessage: String?
 
   private let client = DLNAClient()
+  private let wifiWatcher = CameraWiFiWatcher()
   private var loadTask: Task<Void, Never>?
 
   func loadDates() {
@@ -94,12 +257,22 @@ class DLNAViewModel: ObservableObject {
     dateFolders = []
     images = []
 
+    // While searching, join a DIRECT-* network that newly appears.
+    // The watcher is stopped when runDateLoadLoop() returns below.
+    wifiWatcher.start { [weak self] message in
+      guard let self, self.isLoading else { return }
+      self.statusMessage = message
+    }
+
     loadTask = Task {
       await runDateLoadLoop()
+      // A cancelled (superseded) load must not stop the new load's watcher.
+      if !Task.isCancelled { wifiWatcher.stop() }
     }
   }
 
   func loadImages(in folder: DLNADateFolder) {
+    wifiWatcher.stop()
     loadTask?.cancel()
     images = []
     isLoading = true
