@@ -3,7 +3,6 @@ import SwiftUI
 import AppKit
 import CoreWLAN
 import CoreLocation
-import Security
 
 // MARK: - Models
 struct DLNAImageItem: Identifiable, Hashable {
@@ -77,48 +76,32 @@ class ImageSaver: ObservableObject {
 }
 
 // MARK: - Camera Wi-Fi Auto Connect
-/// While "Searching for camera..." is shown, watches for the camera's
-/// DIRECT-* network and joins it.
+/// While the date list is loading, watches for the camera's Wi-Fi and
+/// joins it.  Deliberately simple — reliability over speed:
 ///
-/// Candidates must satisfy BOTH:
-///   1. SSID starts with "DIRECT-", and
-///   2. the SSID is in the interface's configured (remembered) network
-///      profiles — i.e. it has been joined before and selecting it in
-///      the Wi-Fi menu connects without asking for a password.
+/// - Scans every 3 seconds (full scan only).
+/// - Candidates: SSIDs that start with "DIRECT-" AND are in the
+///   interface's configured (remembered) network profiles — the
+///   camera has been joined before, so the system has its password
+///   and `associate` only needs `nil`.  A never-joined DIRECT-*
+///   network (a printer's, say) is never attempted.
+/// - Tries the strongest candidate only; a failure is retried on the
+///   next scan round.
+/// - `associate` sometimes reports -3900 (tmpErr) while the system
+///   finishes joining in the background, so on that error the current
+///   SSID is polled for up to 5 seconds before calling it a failure.
 ///
-/// A never-joined DIRECT-* network (e.g. a printer's) is never even
-/// attempted: it has no saved password, so `associate` cannot succeed,
-/// and trying it only delays the real camera.  This configured-only
-/// filter replaces the earlier "newly appeared since launch" rule,
-/// whose job was telling the camera apart from other DIRECT-*
-/// networks; as a side effect, a camera that is already on when the
-/// app launches is now joined too.
-///
-/// Candidates are tried strongest-signal first, all in one pass.
-/// A failed SSID is not blacklisted forever — it gets a short
-/// cooldown and is retried on a later scan (the camera may still
-/// have been booting).
-///
-/// Joining tries, in order: `passwordOverride`, the saved AirPort
-/// password in the Keychain, then `nil` (already-known network).
-/// Passing `nil` alone is unreliable on recent macOS for saved
-/// networks, hence the Keychain step.
+/// Joining passes `passwordOverride`, or `nil` when it is empty.
 final class CameraWiFiWatcher: NSObject, CLLocationManagerDelegate {
   /// Password shown on the camera, if you want to supply it from code.
-  /// Leave empty to use the Keychain / known-network path.
+  /// Leave empty to let the system use the saved password.
   var passwordOverride: String = ""
 
   private let locationManager = CLLocationManager()
   private var scanTask: Task<Void, Never>?
-  private let lock = NSLock()
-  private var lastAttemptAt: [String: Date] = [:]
-  private let retryCooldown: TimeInterval = 15
 
   func start(onStatus: @escaping @MainActor (String) -> Void) {
     stop()
-    lock.lock()
-    lastAttemptAt = [:]
-    lock.unlock()
 
     locationManager.delegate = self
     switch locationManager.authorizationStatus {
@@ -165,9 +148,11 @@ final class CameraWiFiWatcher: NSObject, CLLocationManagerDelegate {
     if let current = interface.ssid(), current.hasPrefix("DIRECT-") { return }
 
     // If the configured list cannot be read, do not guess: attempting
-    // unknown networks is exactly the failure this version removes.
-    let known = Self.configuredSSIDs(of: interface)
-    guard !known.isEmpty else { return }
+    // unknown networks is exactly the failure the configured-only
+    // rule removes.
+    let knownDirect = Self.configuredSSIDs(of: interface)
+      .filter { $0.hasPrefix("DIRECT-") }
+    guard !knownDirect.isEmpty else { return }
 
     let networks: Set<CWNetwork>
     do {
@@ -176,63 +161,40 @@ final class CameraWiFiWatcher: NSObject, CLLocationManagerDelegate {
       return  // Transient scan failure; the next round retries.
     }
 
-    // Without Location authorization every SSID is nil, so this is empty.
+    // Without Location authorization every SSID is nil, so this is
+    // empty.  A round whose results still have nil SSIDs finds
+    // nothing either; a later round sees them filled in.
     let candidates = networks
       .filter { network in
-        guard let ssid = network.ssid, ssid.hasPrefix("DIRECT-") else { return false }
-        return known.contains(ssid)
+        guard let ssid = network.ssid else { return false }
+        return knownDirect.contains(ssid)
       }
       .sorted { $0.rssiValue > $1.rssiValue }
-    guard !candidates.isEmpty else { return }
+    guard let target = candidates.first, let ssid = target.ssid else { return }
 
-    // Drop candidates still in their post-failure cooldown.
-    lock.lock()
-    let now = Date()
-    let eligible = candidates.filter { network in
-      guard let ssid = network.ssid, let last = lastAttemptAt[ssid] else { return true }
-      return now.timeIntervalSince(last) >= retryCooldown
-    }
-    lock.unlock()
-    guard !eligible.isEmpty else { return }
+    Task { @MainActor in onStatus("Found \(ssid) — connecting…") }
 
-    for target in eligible {
-      guard let ssid = target.ssid else { continue }
-      lock.lock()
-      lastAttemptAt[ssid] = Date()
-      lock.unlock()
-
-      Task { @MainActor in onStatus("Found \(ssid) — connecting…") }
-
-      let password = !passwordOverride.isEmpty ? passwordOverride : Self.savedPassword(for: ssid)
-      do {
-        try interface.associate(to: target, password: password)
-        Task { @MainActor in onStatus("Joined \(ssid) — waiting for camera…") }
+    let password: String? = passwordOverride.isEmpty ? nil : passwordOverride
+    do {
+      try interface.associate(to: target, password: password)
+    } catch let e as NSError {
+      // -3900 (tmpErr): the system often completes the join in the
+      // background anyway — poll before treating it as a failure.
+      var joined = false
+      if e.domain == "com.apple.wifi.apple80211API.error" && e.code == -3900 {
+        for _ in 0..<10 where !joined {
+          Thread.sleep(forTimeInterval: 0.5)
+          joined = interface.ssid() == ssid
+        }
+      }
+      guard joined else {
+        Task { @MainActor in onStatus("Found \(ssid), but joining failed — will retry") }
         return
-      } catch {
-        continue  // Try the next known candidate in this same pass.
       }
     }
-
-    if let first = eligible.first, let ssid = first.ssid {
-      Task { @MainActor in
-        onStatus("Found \(ssid), but joining failed — will retry")
-      }
-    }
+    Task { @MainActor in onStatus("Joined \(ssid) — waiting for camera…") }
   }
 
-  private static func savedPassword(for ssid: String) -> String? {
-    let query: [String: Any] = [
-      kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: "AirPort Network Password",
-      kSecAttrAccount as String: ssid,
-      kSecReturnData as String: true,
-      kSecMatchLimit as String: kSecMatchLimitOne,
-    ]
-    var result: AnyObject?
-    guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-          let data = result as? Data else { return nil }
-    return String(data: data, encoding: .utf8)
-  }
 }
 
 // MARK: - ViewModel
@@ -257,7 +219,7 @@ class DLNAViewModel: ObservableObject {
     dateFolders = []
     images = []
 
-    // While searching, join a DIRECT-* network that newly appears.
+    // While searching, join a configured DIRECT-* network (the camera).
     // The watcher is stopped when runDateLoadLoop() returns below.
     wifiWatcher.start { [weak self] message in
       guard let self, self.isLoading else { return }
@@ -292,8 +254,20 @@ class DLNAViewModel: ObservableObject {
     }
   }
 
+  private func currentSSID() -> String {
+    CWWiFiClient.shared().interface()?.ssid() ?? "(none)"
+  }
+
   private func runDateLoadLoop() async {
     while !Task.isCancelled {
+      // The camera (10.0.0.1) only exists on its own DIRECT-* network.
+      // An attempt fired on any other network is guaranteed to fail —
+      // and can hang for tens of seconds before failing — so wait
+      // until the watcher has joined the camera network.
+      if !currentSSID().hasPrefix("DIRECT-") {
+        try? await Task.sleep(for: .seconds(1))
+        continue
+      }
       do {
         for try await folders in client.fetchDateFolderPages() {
           guard !Task.isCancelled else { break }
