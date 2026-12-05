@@ -3,7 +3,6 @@ import SwiftUI
 import AppKit
 import CoreWLAN
 import CoreLocation
-import os
 import Security
 
 // MARK: - Models
@@ -77,8 +76,6 @@ class ImageSaver: ObservableObject {
   }
 }
 
-private let wifiLog = Logger(subsystem: "jp.p4ken.nex6-wireless-transfer", category: "wifi")
-
 // MARK: - Camera reachability
 /// Asks the camera directly instead of judging by SSID, so that a manual
 /// join still works when macOS hides the SSID from this app.
@@ -86,16 +83,8 @@ func isCameraReachable() async -> Bool {
   var request = URLRequest(url: URL(string: "http://10.0.0.1:64321/DmsDesc.xml")!)
   request.timeoutInterval = 2
   request.cachePolicy = .reloadIgnoringLocalCacheData
-  do {
-    let (_, response) = try await URLSession.shared.data(for: request)
-    let status = (response as? HTTPURLResponse)?.statusCode ?? -1
-    wifiLog.debug("probe: HTTP \(status)")
-    return status == 200
-  } catch {
-    let e = error as NSError
-    wifiLog.debug("probe failed: \(e.domain, privacy: .public) \(e.code)")
-    return false
-  }
+  let result = try? await URLSession.shared.data(for: request)
+  return (result?.1 as? HTTPURLResponse)?.statusCode == 200
 }
 
 // MARK: - Camera Password Store
@@ -113,9 +102,8 @@ enum CameraPasswordStore {
     var request = query(ssid)
     request[kSecReturnData as String] = true
     var item: CFTypeRef?
-    let status = SecItemCopyMatching(request as CFDictionary, &item)
-    wifiLog.debug("keychain read: \(status)")
-    guard status == errSecSuccess, let data = item as? Data else { return nil }
+    guard SecItemCopyMatching(request as CFDictionary, &item) == errSecSuccess,
+          let data = item as? Data else { return nil }
     return String(data: data, encoding: .utf8)
   }
 
@@ -143,10 +131,7 @@ final class CameraWiFiWatcher: NSObject, CLLocationManagerDelegate {
     stop()
 
     locationManager.delegate = self
-    let status = locationManager.authorizationStatus
-    // 0: notDetermined, 1: restricted, 2: denied, 3: always, 4: whenInUse
-    wifiLog.notice("start: location authorization = \(status.rawValue)")
-    switch status {
+    switch locationManager.authorizationStatus {
     case .notDetermined:
       locationManager.requestAlwaysAuthorization()
     case .denied, .restricted:
@@ -175,32 +160,21 @@ final class CameraWiFiWatcher: NSObject, CLLocationManagerDelegate {
     scanTask = nil
   }
 
-  func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-    wifiLog.notice("location authorization changed: \(manager.authorizationStatus.rawValue)")
-  }
-
-  func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-    wifiLog.error("location error: \(error.localizedDescription, privacy: .public)")
-  }
+  // Authorization may arrive after start(); the scan loop keeps running
+  // and starts seeing real SSIDs as soon as it is granted.
+  func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {}
 
   /// Returns the SSID if joining it failed, otherwise nil.
   private func scanOnce(onStatus: @escaping @MainActor (String) -> Void) -> String? {
-    guard let interface = CWWiFiClient.shared().interface() else {
-      wifiLog.error("scan: no Wi-Fi interface")
-      return nil
-    }
+    guard let interface = CWWiFiClient.shared().interface() else { return nil }
 
-    let current = interface.ssid()
-    wifiLog.debug("scan: current SSID = \(current ?? "(nil)", privacy: .public)")
-    if let current, current.hasPrefix("DIRECT-") { return nil }
+    // Already on a camera network — nothing to switch.
+    if let current = interface.ssid(), current.hasPrefix("DIRECT-") { return nil }
 
     let profiles = interface.configuration()?.networkProfiles.array ?? []
-    let profileSSIDs = profiles.compactMap { ($0 as? CWNetworkProfile)?.ssid }
-    let knownDirect = Set(profileSSIDs.filter { $0.hasPrefix("DIRECT-") })
-    wifiLog.debug(
-      "scan: profiles = \(profiles.count), with SSID = \(profileSSIDs.count), DIRECT- = \(knownDirect.count)")
+    let knownDirect = Set(
+      profiles.compactMap { ($0 as? CWNetworkProfile)?.ssid }.filter { $0.hasPrefix("DIRECT-") })
     guard !knownDirect.isEmpty else {
-      wifiLog.error("scan: no remembered DIRECT- network is visible to this app")
       Task { @MainActor in onStatus("No saved DIRECT- network found — join the camera manually") }
       return nil
     }
@@ -209,15 +183,11 @@ final class CameraWiFiWatcher: NSObject, CLLocationManagerDelegate {
     do {
       networks = try interface.scanForNetworks(withSSID: nil)
     } catch {
-      let e = error as NSError
-      wifiLog.error("scan failed: \(e.domain, privacy: .public) \(e.code)")
-      return nil
+      return nil  // Transient scan failure; the next round retries.
     }
 
     let named = networks.filter { !($0.ssid ?? "").isEmpty }
-    wifiLog.debug("scan: networks = \(networks.count), with SSID = \(named.count)")
     if !networks.isEmpty && named.isEmpty {
-      wifiLog.error("scan: all SSIDs are hidden — Location permission is not effective")
       Task { @MainActor in
         onStatus("macOS is hiding network names — check Location permission, or join manually")
       }
@@ -227,21 +197,15 @@ final class CameraWiFiWatcher: NSObject, CLLocationManagerDelegate {
     let candidates = named
       .filter { knownDirect.contains($0.ssid ?? "") }
       .sorted { $0.rssiValue > $1.rssiValue }
-    guard let target = candidates.first, let ssid = target.ssid else {
-      wifiLog.debug("scan: camera network not in range")
-      return nil
-    }
+    guard let target = candidates.first, let ssid = target.ssid else { return nil }
 
-    wifiLog.notice("joining \(ssid, privacy: .public)")
     Task { @MainActor in onStatus("Found \(ssid) — connecting…") }
 
     // nil leaves it to the system's saved password.
     let password = CameraPasswordStore.load(for: ssid)
-    wifiLog.notice("password supplied by app: \(password != nil)")
     do {
       try interface.associate(to: target, password: password)
     } catch let e as NSError {
-      wifiLog.error("associate failed: \(e.domain, privacy: .public) \(e.code)")
       // -3900 (tmpErr): the join often completes in the background.
       var joined = false
       if e.domain == "com.apple.wifi.apple80211API.error" && e.code == -3900 {
@@ -252,7 +216,6 @@ final class CameraWiFiWatcher: NSObject, CLLocationManagerDelegate {
       }
       guard joined else { return ssid }
     }
-    wifiLog.notice("joined \(ssid, privacy: .public)")
     Task { @MainActor in onStatus("Joined \(ssid) — waiting for camera…") }
     return nil
   }
