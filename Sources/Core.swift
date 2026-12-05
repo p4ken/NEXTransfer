@@ -3,6 +3,8 @@ import SwiftUI
 import AppKit
 import CoreWLAN
 import CoreLocation
+import os
+import Security
 
 // MARK: - Models
 struct DLNAImageItem: Identifiable, Hashable {
@@ -75,38 +77,77 @@ class ImageSaver: ObservableObject {
   }
 }
 
-// MARK: - Camera Wi-Fi Auto Connect
-/// While the date list is loading, watches for the camera's Wi-Fi and
-/// joins it.  Deliberately simple — reliability over speed:
-///
-/// - Scans every 3 seconds (full scan only).
-/// - Candidates: SSIDs that start with "DIRECT-" AND are in the
-///   interface's configured (remembered) network profiles — the
-///   camera has been joined before, so the system has its password
-///   and `associate` only needs `nil`.  A never-joined DIRECT-*
-///   network (a printer's, say) is never attempted.
-/// - Tries the strongest candidate only; a failure is retried on the
-///   next scan round.
-/// - `associate` sometimes reports -3900 (tmpErr) while the system
-///   finishes joining in the background, so on that error the current
-///   SSID is polled for up to 5 seconds before calling it a failure.
-///
-/// Joining passes `passwordOverride`, or `nil` when it is empty.
-final class CameraWiFiWatcher: NSObject, CLLocationManagerDelegate {
-  /// Password shown on the camera, if you want to supply it from code.
-  /// Leave empty to let the system use the saved password.
-  var passwordOverride: String = ""
+private let wifiLog = Logger(subsystem: "jp.p4ken.nex6-wireless-transfer", category: "wifi")
 
+// MARK: - Camera reachability
+/// Asks the camera directly instead of judging by SSID, so that a manual
+/// join still works when macOS hides the SSID from this app.
+func isCameraReachable() async -> Bool {
+  var request = URLRequest(url: URL(string: "http://10.0.0.1:64321/DmsDesc.xml")!)
+  request.timeoutInterval = 2
+  request.cachePolicy = .reloadIgnoringLocalCacheData
+  do {
+    let (_, response) = try await URLSession.shared.data(for: request)
+    let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+    wifiLog.debug("probe: HTTP \(status)")
+    return status == 200
+  } catch {
+    let e = error as NSError
+    wifiLog.debug("probe failed: \(e.domain, privacy: .public) \(e.code)")
+    return false
+  }
+}
+
+// MARK: - Camera Password Store
+/// Keeps the password typed in the UI in the Keychain, one item per SSID.
+enum CameraPasswordStore {
+  private static func query(_ ssid: String) -> [String: Any] {
+    [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: "jp.p4ken.nex6-wireless-transfer",
+      kSecAttrAccount as String: ssid,
+    ]
+  }
+
+  static func load(for ssid: String) -> String? {
+    var request = query(ssid)
+    request[kSecReturnData as String] = true
+    var item: CFTypeRef?
+    let status = SecItemCopyMatching(request as CFDictionary, &item)
+    wifiLog.debug("keychain read: \(status)")
+    guard status == errSecSuccess, let data = item as? Data else { return nil }
+    return String(data: data, encoding: .utf8)
+  }
+
+  static func save(_ password: String, for ssid: String) -> Bool {
+    SecItemDelete(query(ssid) as CFDictionary)
+    var attributes = query(ssid)
+    attributes[kSecValueData as String] = Data(password.utf8)
+    return SecItemAdd(attributes as CFDictionary, nil) == errSecSuccess
+  }
+}
+
+// MARK: - Camera Wi-Fi Auto Connect
+/// While the date list is loading, scans every 3 seconds and joins the
+/// strongest remembered "DIRECT-" network.  If joining fails and no
+/// password is saved, scanning stops and the UI asks for one.  With a
+/// saved password it keeps retrying (the camera may just be off).
+final class CameraWiFiWatcher: NSObject, CLLocationManagerDelegate {
   private let locationManager = CLLocationManager()
   private var scanTask: Task<Void, Never>?
 
-  func start(onStatus: @escaping @MainActor (String) -> Void) {
+  func start(
+    onStatus: @escaping @MainActor (String) -> Void,
+    onJoinFailed: @escaping @MainActor (_ ssid: String, _ needsPassword: Bool) -> Void
+  ) {
     stop()
 
     locationManager.delegate = self
-    switch locationManager.authorizationStatus {
+    let status = locationManager.authorizationStatus
+    // 0: notDetermined, 1: restricted, 2: denied, 3: always, 4: whenInUse
+    wifiLog.notice("start: location authorization = \(status.rawValue)")
+    switch status {
     case .notDetermined:
-      // Without this, scan results have their SSIDs redacted on macOS 14+.
       locationManager.requestAlwaysAuthorization()
     case .denied, .restricted:
       Task { @MainActor in
@@ -118,7 +159,12 @@ final class CameraWiFiWatcher: NSObject, CLLocationManagerDelegate {
 
     scanTask = Task.detached(priority: .utility) { [weak self] in
       while !Task.isCancelled {
-        self?.scanOnce(onStatus: onStatus)
+        if let failedSSID = self?.scanOnce(onStatus: onStatus) {
+          if Task.isCancelled { return }
+          let needsPassword = CameraPasswordStore.load(for: failedSSID) == nil
+          await onJoinFailed(failedSSID, needsPassword)
+          if needsPassword { return }
+        }
         try? await Task.sleep(for: .seconds(3))
       }
     }
@@ -129,57 +175,74 @@ final class CameraWiFiWatcher: NSObject, CLLocationManagerDelegate {
     scanTask = nil
   }
 
-  // Authorization may arrive after start(); the scan loop keeps running
-  // and starts seeing real SSIDs as soon as it is granted.
-  func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {}
-
-  /// SSIDs of every network this Mac has joined before.
-  /// `configuration()` returns nil on error; `networkProfiles` is an
-  /// NSOrderedSet of CWNetworkProfile (order = auto-join order).
-  private static func configuredSSIDs(of interface: CWInterface) -> Set<String> {
-    guard let profiles = interface.configuration()?.networkProfiles else { return [] }
-    return Set(profiles.array.compactMap { ($0 as? CWNetworkProfile)?.ssid })
+  func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+    wifiLog.notice("location authorization changed: \(manager.authorizationStatus.rawValue)")
   }
 
-  private func scanOnce(onStatus: @escaping @MainActor (String) -> Void) {
-    guard let interface = CWWiFiClient.shared().interface() else { return }
+  func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+    wifiLog.error("location error: \(error.localizedDescription, privacy: .public)")
+  }
 
-    // Already on a camera network — nothing to switch.
-    if let current = interface.ssid(), current.hasPrefix("DIRECT-") { return }
+  /// Returns the SSID if joining it failed, otherwise nil.
+  private func scanOnce(onStatus: @escaping @MainActor (String) -> Void) -> String? {
+    guard let interface = CWWiFiClient.shared().interface() else {
+      wifiLog.error("scan: no Wi-Fi interface")
+      return nil
+    }
 
-    // If the configured list cannot be read, do not guess: attempting
-    // unknown networks is exactly the failure the configured-only
-    // rule removes.
-    let knownDirect = Self.configuredSSIDs(of: interface)
-      .filter { $0.hasPrefix("DIRECT-") }
-    guard !knownDirect.isEmpty else { return }
+    let current = interface.ssid()
+    wifiLog.debug("scan: current SSID = \(current ?? "(nil)", privacy: .public)")
+    if let current, current.hasPrefix("DIRECT-") { return nil }
+
+    let profiles = interface.configuration()?.networkProfiles.array ?? []
+    let profileSSIDs = profiles.compactMap { ($0 as? CWNetworkProfile)?.ssid }
+    let knownDirect = Set(profileSSIDs.filter { $0.hasPrefix("DIRECT-") })
+    wifiLog.debug(
+      "scan: profiles = \(profiles.count), with SSID = \(profileSSIDs.count), DIRECT- = \(knownDirect.count)")
+    guard !knownDirect.isEmpty else {
+      wifiLog.error("scan: no remembered DIRECT- network is visible to this app")
+      Task { @MainActor in onStatus("No saved DIRECT- network found — join the camera manually") }
+      return nil
+    }
 
     let networks: Set<CWNetwork>
     do {
       networks = try interface.scanForNetworks(withSSID: nil)
     } catch {
-      return  // Transient scan failure; the next round retries.
+      let e = error as NSError
+      wifiLog.error("scan failed: \(e.domain, privacy: .public) \(e.code)")
+      return nil
     }
 
-    // Without Location authorization every SSID is nil, so this is
-    // empty.  A round whose results still have nil SSIDs finds
-    // nothing either; a later round sees them filled in.
-    let candidates = networks
-      .filter { network in
-        guard let ssid = network.ssid else { return false }
-        return knownDirect.contains(ssid)
+    let named = networks.filter { !($0.ssid ?? "").isEmpty }
+    wifiLog.debug("scan: networks = \(networks.count), with SSID = \(named.count)")
+    if !networks.isEmpty && named.isEmpty {
+      wifiLog.error("scan: all SSIDs are hidden — Location permission is not effective")
+      Task { @MainActor in
+        onStatus("macOS is hiding network names — check Location permission, or join manually")
       }
-      .sorted { $0.rssiValue > $1.rssiValue }
-    guard let target = candidates.first, let ssid = target.ssid else { return }
+      return nil
+    }
 
+    let candidates = named
+      .filter { knownDirect.contains($0.ssid ?? "") }
+      .sorted { $0.rssiValue > $1.rssiValue }
+    guard let target = candidates.first, let ssid = target.ssid else {
+      wifiLog.debug("scan: camera network not in range")
+      return nil
+    }
+
+    wifiLog.notice("joining \(ssid, privacy: .public)")
     Task { @MainActor in onStatus("Found \(ssid) — connecting…") }
 
-    let password: String? = passwordOverride.isEmpty ? nil : passwordOverride
+    // nil leaves it to the system's saved password.
+    let password = CameraPasswordStore.load(for: ssid)
+    wifiLog.notice("password supplied by app: \(password != nil)")
     do {
       try interface.associate(to: target, password: password)
     } catch let e as NSError {
-      // -3900 (tmpErr): the system often completes the join in the
-      // background anyway — poll before treating it as a failure.
+      wifiLog.error("associate failed: \(e.domain, privacy: .public) \(e.code)")
+      // -3900 (tmpErr): the join often completes in the background.
       var joined = false
       if e.domain == "com.apple.wifi.apple80211API.error" && e.code == -3900 {
         for _ in 0..<10 where !joined {
@@ -187,14 +250,12 @@ final class CameraWiFiWatcher: NSObject, CLLocationManagerDelegate {
           joined = interface.ssid() == ssid
         }
       }
-      guard joined else {
-        Task { @MainActor in onStatus("Found \(ssid), but joining failed — will retry") }
-        return
-      }
+      guard joined else { return ssid }
     }
+    wifiLog.notice("joined \(ssid, privacy: .public)")
     Task { @MainActor in onStatus("Joined \(ssid) — waiting for camera…") }
+    return nil
   }
-
 }
 
 // MARK: - ViewModel
@@ -205,6 +266,9 @@ class DLNAViewModel: ObservableObject {
   @Published var isLoading = false
   @Published var statusMessage: String?   // replaces errorMessage for both info and errors
   @Published var errorMessage: String?
+  @Published var passwordSSID: String?   // non-nil while asking for the password
+  @Published var passwordInput = ""
+  @Published var failedSSID: String?     // join failed, but a password is saved
 
   private let client = DLNAClient()
   private let wifiWatcher = CameraWiFiWatcher()
@@ -218,19 +282,51 @@ class DLNAViewModel: ObservableObject {
     statusMessage = nil
     dateFolders = []
     images = []
+    passwordSSID = nil
+    passwordInput = ""
+    failedSSID = nil
 
     // While searching, join a configured DIRECT-* network (the camera).
     // The watcher is stopped when runDateLoadLoop() returns below.
-    wifiWatcher.start { [weak self] message in
-      guard let self, self.isLoading else { return }
-      self.statusMessage = message
-    }
+    wifiWatcher.start(
+      onStatus: { [weak self] message in
+        guard let self, self.isLoading else { return }
+        self.statusMessage = message
+      },
+      onJoinFailed: { [weak self] ssid, needsPassword in
+        guard let self, self.isLoading else { return }
+        if needsPassword {
+          self.passwordSSID = ssid
+        } else {
+          self.failedSSID = ssid
+          self.statusMessage = "Could not join \(ssid). Is the camera on? Retrying…"
+        }
+      })
 
     loadTask = Task {
       await runDateLoadLoop()
       // A cancelled (superseded) load must not stop the new load's watcher.
       if !Task.isCancelled { wifiWatcher.stop() }
     }
+  }
+
+  /// For when the saved password is no longer right.
+  func changePassword() {
+    wifiWatcher.stop()
+    passwordSSID = failedSSID
+  }
+
+  /// An empty input just retries with what is already saved.
+  func submitPassword() {
+    guard let ssid = passwordSSID else { return }
+    if !passwordInput.isEmpty, !CameraPasswordStore.save(passwordInput, for: ssid) {
+      passwordSSID = nil
+      isLoading = false
+      errorMessage = "Could not save the password to the Keychain."
+      loadTask?.cancel()
+      return
+    }
+    loadDates()
   }
 
   func loadImages(in folder: DLNADateFolder) {
@@ -254,20 +350,14 @@ class DLNAViewModel: ObservableObject {
     }
   }
 
-  private func currentSSID() -> String {
-    CWWiFiClient.shared().interface()?.ssid() ?? "(none)"
-  }
-
   private func runDateLoadLoop() async {
     while !Task.isCancelled {
-      // The camera (10.0.0.1) only exists on its own DIRECT-* network.
-      // An attempt fired on any other network is guaranteed to fail —
-      // and can hang for tens of seconds before failing — so wait
-      // until the watcher has joined the camera network.
-      if !currentSSID().hasPrefix("DIRECT-") {
+      // Wait until the camera answers, however the network was joined.
+      if !(await isCameraReachable()) {
         try? await Task.sleep(for: .seconds(1))
         continue
       }
+      passwordSSID = nil
       do {
         for try await folders in client.fetchDateFolderPages() {
           guard !Task.isCancelled else { break }
@@ -329,10 +419,28 @@ struct ContentView: View {
             .frame(maxWidth: .infinity)
         }
 
-        if viewModel.isLoading {
-          ProgressView(viewModel.statusMessage ?? "Searching for camera...")
-            .padding()
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        if let ssid = viewModel.passwordSSID {
+          VStack(spacing: 12) {
+            Text("Could not join \(ssid)")
+              .font(.headline)
+            Text("Enter the password shown on the camera.")
+            SecureField("Password", text: $viewModel.passwordInput)
+              .textFieldStyle(.roundedBorder)
+              .frame(maxWidth: 240)
+              .onSubmit { viewModel.submitPassword() }
+            Button("Connect") { viewModel.submitPassword() }
+          }
+          .padding()
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if viewModel.isLoading {
+          VStack {
+            ProgressView(viewModel.statusMessage ?? "Searching for camera...")
+            if viewModel.failedSSID != nil {
+              Button("Change password…") { viewModel.changePassword() }
+            }
+          }
+          .padding()
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let error = viewModel.errorMessage {
           VStack {
             Image(systemName: "exclamationmark.triangle.fill")
@@ -420,7 +528,12 @@ struct ImageThumbnailView: View {
   let isSaving: Bool
   let onTap: () -> Void
 
-  @State private var isHovered = false
+  // Not @State: its macro plugin ships only with Xcode on the macOS 27 SDK.
+  private var hoverState = State(initialValue: false)
+  private var isHovered: Bool {
+    get { hoverState.wrappedValue }
+    nonmutating set { hoverState.wrappedValue = newValue }
+  }
 
   var body: some View {
     ZStack(alignment: .bottom) {
